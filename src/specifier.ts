@@ -7,6 +7,8 @@
  * package and one subpath; `@scope` alone is not a package at all.
  */
 
+import module from 'node:module';
+
 export class SlopguardError extends Error {
   constructor(
     message: string,
@@ -31,9 +33,11 @@ export interface Parsed {
 /**
  * Node builtins, with and without the `node:` prefix.
  *
- * The list is deliberately explicit. `require('node:anything')` does not
- * resolve, so treating the whole prefix as a builtin waves through
- * `node:fs-extra` — a specifier that looks official and is not.
+ * A fallback only. The runtime's own `isBuiltin` is used when it exists,
+ * because a hand-maintained list is wrong in both directions: it rejects
+ * `node:test` and `fs/promises`, which are real, and a naive
+ * prefix-then-first-segment check accepts `node:fs/ghost`, which raises
+ * ERR_UNKNOWN_BUILTIN_MODULE.
  */
 export const BUILTINS: ReadonlySet<string> = new Set([
   'assert', 'async_hooks', 'buffer', 'child_process', 'cluster', 'console', 'constants',
@@ -44,6 +48,16 @@ export const BUILTINS: ReadonlySet<string> = new Set([
 ]);
 
 const VALID_NAME = /^(?:@[a-z0-9-*~][a-z0-9-*._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+
+/** The runtime's answer where available, the list otherwise. */
+export function isBuiltinSpecifier(specifier: string): boolean {
+  const runtime = (module as unknown as { isBuiltin?: (name: string) => boolean }).isBuiltin;
+  if (typeof runtime === 'function') return runtime(specifier);
+  const bare = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
+  // Subpaths like `fs/promises` are real; `fs/ghost` is not, and the list
+  // cannot tell them apart — which is why the runtime check comes first.
+  return BUILTINS.has(bare);
+}
 
 export function parseSpecifier(specifier: string): Parsed {
   if (typeof specifier !== 'string' || specifier.length === 0) {
@@ -57,12 +71,14 @@ export function parseSpecifier(specifier: string): Parsed {
   if (specifier.startsWith('/')) return { kind: 'absolute', specifier };
 
   if (specifier.startsWith('node:')) {
-    const name = specifier.slice(5).split('/')[0]!;
-    // `node:fs-extra` looks official and resolves to nothing.
-    return BUILTINS.has(name) ? { kind: 'builtin', specifier } : { kind: 'url', specifier };
+    // `node:fs-extra` looks official and resolves to nothing; so does
+    // `node:fs/ghost`, which a first-segment check would wave through.
+    return isBuiltinSpecifier(specifier)
+      ? { kind: 'builtin', specifier }
+      : { kind: 'url', specifier };
   }
   if (/^[a-z][a-z0-9+.-]*:/i.test(specifier)) return { kind: 'url', specifier };
-  if (BUILTINS.has(specifier)) return { kind: 'builtin', specifier };
+  if (isBuiltinSpecifier(specifier)) return { kind: 'builtin', specifier };
 
   const parts = specifier.split('/');
   const scoped = specifier.startsWith('@');

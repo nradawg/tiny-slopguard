@@ -140,6 +140,8 @@ export interface CheckOptions extends ResolveOptions {
   from?: string;
   /** How the import was written. Decides the conditions. See scan.ts. */
   syntax?: Syntax;
+  /** @internal — internal aliases already followed, to catch cycles. */
+  visited?: ReadonlySet<string>;
 }
 
 function trusted(options: CheckOptions, name: string): boolean {
@@ -339,12 +341,17 @@ export function checkSpecifier(
         parsed.kind === 'relative' && options.from !== undefined
           ? joinPath(options.from, specifier)
           : specifier;
+      // When the importer is known, ONLY its resolved path counts. Falling
+      // back to the raw specifier lets a root `config.js` vouch for an
+      // import in `src/worker.js` that meant `src/config.js`.
+      const candidates =
+        options.from !== undefined && parsed.kind === 'relative'
+          ? [resolvedPath, `./${resolvedPath}`]
+          : [specifier, resolvedPath, `./${resolvedPath}`];
       const known =
         project.files === undefined
           ? undefined
-          : project.files.has(resolvedPath) ||
-            project.files.has(`./${resolvedPath}`) ||
-            project.files.has(specifier);
+          : candidates.some((candidate) => project.files!.has(candidate));
       return {
         specifier,
         verdict:
@@ -389,9 +396,25 @@ export function checkSpecifier(
         };
       }
       // An internal alias can point at a bare specifier, which then has to
-      // resolve like any other.
+      // resolve like any other — including at another alias. A manifest
+      // saying `{"#a": "#a"}` is a cycle, and following it without a
+      // record is a RangeError instead of a verdict.
       if (!resolved.target.startsWith('./') && !resolved.target.startsWith('/')) {
-        return checkSpecifier(resolved.target, project, options);
+        const visited = options.visited ?? new Set<string>();
+        if (visited.has(specifier) || visited.size > 16) {
+          return {
+            specifier,
+            verdict: { kind: 'unsupported', why: 'the imports map is cyclic' },
+            problem: true,
+            safeToInstall: false,
+            verified: true,
+            detail: `${specifier} resolves back through itself; this imports map has a cycle`,
+          };
+        }
+        return checkSpecifier(resolved.target, project, {
+          ...options,
+          visited: new Set([...visited, specifier]),
+        });
       }
       const present = project.files?.has(resolved.target);
       return {

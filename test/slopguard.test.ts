@@ -320,6 +320,36 @@ describe('specifiers', () => {
     expect(checkSpecifier('node:path', project()).verdict.kind).toBe('builtin');
   });
 
+  it('accepts real builtin subpaths and refuses invented ones', () => {
+    // `node:fs/ghost` raises ERR_UNKNOWN_BUILTIN_MODULE; a first-segment
+    // check waves it through.
+    expect(checkSpecifier('node:fs/promises', project()).verdict.kind).toBe('builtin');
+    expect(checkSpecifier('node:fs/ghost', project()).problem).toBe(true);
+    expect(checkSpecifier('node:test', project()).verdict.kind).toBe('builtin');
+  });
+
+  it('does not let a root file vouch for an importer-relative path', () => {
+    const files = new Set(['src/worker.js', 'config.js', './config.js']);
+    const withFiles = project({ files });
+    expect(checkSpecifier('./config.js', withFiles, { from: 'src/worker.js' }).problem).toBe(true);
+  });
+
+  it('returns a verdict rather than overflowing on a cyclic alias', () => {
+    const cyclic = project({
+      manifest: { dependencies: {}, imports: { '#a': '#a' } },
+    });
+    const result = checkSpecifier('#a', cyclic);
+    expect(result.problem).toBe(true);
+    expect(result.detail).toMatch(/cycle/);
+  });
+
+  it('handles a longer alias cycle', () => {
+    const cyclic = project({
+      manifest: { dependencies: {}, imports: { '#a': '#b', '#b': '#c', '#c': '#a' } },
+    });
+    expect(checkSpecifier('#a', cyclic).problem).toBe(true);
+  });
+
   it('refuses an invalid package name', () => {
     expect(() => parseSpecifier('Foo Bar')).toThrow(/not a valid npm package name/);
     expect(() => parseSpecifier('')).toThrow(SlopguardError);
@@ -423,6 +453,14 @@ describe('scanning', () => {
   it('descends into a nested template expression', () => {
     const source = 'const x = `a ${`b ${require("deep")}`}`;';
     expect(scanSource(source).map((each) => each.specifier)).toEqual(['deep']);
+  });
+
+  it('finds a dynamic import that carries options', () => {
+    // `import("ghost", { with: … })` is valid and executes.
+    expect(scanSource('await import("ghost", {});').map((e) => e.specifier)).toEqual(['ghost']);
+    expect(
+      scanSource('await import("g2", { with: { type: "json" } });').map((e) => e.specifier),
+    ).toEqual(['g2']);
   });
 
   it('records how each import was written', () => {

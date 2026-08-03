@@ -19,8 +19,10 @@
 const IMPORT_PATTERNS: readonly { pattern: RegExp; syntax: Syntax }[] = [
   { pattern: /\bimport\s+(?:[\w*{},\s$]+\s+from\s+)?(['"])([^'"]+)\1/g, syntax: 'import' },
   { pattern: /\bexport\s+(?:[\w*{},\s$]+\s+)?from\s+(['"])([^'"]+)\1/g, syntax: 'import' },
-  { pattern: /\bimport\s*\(\s*(['"])([^'"]+)\1\s*\)/g, syntax: 'dynamic' },
-  { pattern: /\brequire\s*\(\s*(['"])([^'"]+)\1\s*\)/g, syntax: 'require' },
+  // `[,)]` and not `)`: `import("ghost", { with: … })` is valid and
+  // executes, and a pattern demanding the closing paren finds nothing.
+  { pattern: /\bimport\s*\(\s*(['"])([^'"]+)\1\s*[,)]/g, syntax: 'dynamic' },
+  { pattern: /\brequire\s*\(\s*(['"])([^'"]+)\1\s*[,)]/g, syntax: 'require' },
 ];
 
 /**
