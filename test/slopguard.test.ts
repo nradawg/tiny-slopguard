@@ -26,11 +26,25 @@ const project = (over: Partial<Project> = {}): Project => ({
 // ---------------------------------------------------------------------------
 
 describe('missing versus invented', () => {
-  it('calls a declared-but-uninstalled package missing, and safe to install', () => {
+  it('calls a declared-but-uninstalled package missing', () => {
     const stale = project({ installed: new Map() });
     const result = checkSpecifier('ky', stale);
     expect(result.verdict.kind).toBe('missing');
-    expect(result.safeToInstall).toBe(true);
+  });
+
+  it('does not treat a package.json line as evidence anyone chose it', () => {
+    // In a project an agent wrote, the same model produced the import and
+    // the dependency line under it.
+    const stale = project({ installed: new Map() });
+    expect(checkSpecifier('ky', stale).safeToInstall).toBe(false);
+    expect(checkSpecifier('ky', stale).detail).toMatch(/not evidence that anyone chose it/);
+  });
+
+  it('installs only what an outside source vouched for', () => {
+    const stale = project({ installed: new Map() });
+    const fromLockfile = { trusted: new Set(['ky']) };
+    expect(checkSpecifier('ky', stale, fromLockfile).safeToInstall).toBe(true);
+    expect(checkSpecifier('lodash', stale, fromLockfile).safeToInstall).toBe(false);
   });
 
   it('will NOT call an undeclared, uninstalled name missing', () => {
@@ -70,7 +84,25 @@ describe('missing versus invented', () => {
     });
     const result = checkSpecifier('chalk', phantom);
     expect(result.verdict.kind).toBe('undeclared');
-    expect(result.safeToInstall).toBe(true);
+    expect(result.safeToInstall).toBe(false);
+    expect(checkSpecifier('chalk', phantom, { trusted: new Set(['chalk']) }).safeToInstall).toBe(true);
+  });
+
+  it('reports a resolved target that is not on disk', () => {
+    // An exports map can point at a file the tarball does not contain.
+    const broken = project({
+      manifest: { dependencies: { pkg: '^1.0.0' } },
+      installed: new Map([['pkg', { name: 'pkg', exports: { '.': './dist/index.js' } }]]),
+      files: new Set(['pkg/package.json']),
+    });
+    expect(checkSpecifier('pkg', broken).verdict.kind).toBe('targetMissing');
+  });
+
+  it('says when it could not actually check', () => {
+    // No file listing means the manifest was read, not the disk.
+    expect(checkSpecifier('ky', project()).verified).toBe(false);
+    const withFiles = project({ files: new Set(['ky/dist/index.js']) });
+    expect(checkSpecifier('ky', withFiles).verified).toBe(true);
   });
 
   it('accepts a declared, installed package', () => {
@@ -124,16 +156,29 @@ describe('exports resolution', () => {
     expect(result.verdict).toMatchObject({ kind: 'notExported', blocked: true });
   });
 
-  it('honours the caller condition order', () => {
+  it('lets the MAP order decide, not the caller list order', () => {
+    // Node evaluates the map's keys in declaration order against the set
+    // of active conditions. A resolver that honours the caller's order
+    // predicts a runtime that does not exist.
     const map = { '.': { require: './cjs.js', import: './esm.js', default: './fallback.js' } };
-    expect(resolveExports(map, '.', { conditions: ['import', 'default'] })).toEqual({
-      ok: true,
-      target: './esm.js',
-    });
-    expect(resolveExports(map, '.', { conditions: ['require', 'default'] })).toEqual({
+    expect(resolveExports(map, '.', { conditions: ['import', 'require'] })).toEqual({
       ok: true,
       target: './cjs.js',
     });
+    expect(resolveExports(map, '.', { conditions: ['require', 'import'] })).toEqual({
+      ok: true,
+      target: './cjs.js',
+    });
+    expect(resolveExports(map, '.', { conditions: ['import'] })).toEqual({
+      ok: true,
+      target: './esm.js',
+    });
+  });
+
+  it('treats a null reached through an object key as a refusal', () => {
+    expect(resolveExports({ './p': { node: null, default: './p.js' } }, './p', {
+      conditions: ['node'],
+    })).toEqual({ ok: false, reason: 'blocked' });
   });
 
   it('falls back to default when no condition matches', () => {
@@ -156,10 +201,12 @@ describe('exports resolution', () => {
     expect(() => resolveExports({ '.': './a.js', import: './b.js' }, '.')).toThrow(/mixes/);
   });
 
-  it('takes the first array alternative that resolves', () => {
+  it('skips a null inside an array rather than stopping at it', () => {
+    // A null alternative is a skipped option, not a refusal — treating it
+    // as terminal rejects maps Node accepts.
     expect(resolveExports({ '.': [null, './second.js'] }, '.')).toEqual({
-      ok: false,
-      reason: 'blocked',
+      ok: true,
+      target: './second.js',
     });
     expect(resolveExports({ '.': [{ browser: './b.js' }, './second.js'] }, '.', {
       conditions: ['node'],
@@ -173,7 +220,7 @@ describe('exports resolution', () => {
 
   it('reports a missing file when the filesystem is known', () => {
     const known = project({ files: new Set(['lodash/lodash.js']) });
-    expect(checkSpecifier('lodash/nope', known).verdict.kind).toBe('notExported');
+    expect(checkSpecifier('lodash/nope', known).verdict.kind).toBe('targetMissing');
     expect(checkSpecifier('lodash', known).verdict.kind).toBe('ok');
   });
 });
@@ -226,8 +273,34 @@ describe('specifiers', () => {
     expect(checkSpecifier('./missing.js', known).problem).toBe(true);
   });
 
-  it('does not pretend to resolve package-internal imports', () => {
-    expect(checkSpecifier('#internal', project()).verdict).toMatchObject({ kind: 'unsupported' });
+  it('does not wave a package-internal import through', () => {
+    // Node raises ERR_PACKAGE_IMPORT_NOT_DEFINED; reporting it as fine
+    // hides a typo or a blocked alias.
+    const result = checkSpecifier('#internal', project());
+    expect(result.problem).toBe(true);
+    expect(result.detail).toMatch(/no imports map/);
+  });
+
+  it('resolves an internal import through the project imports map', () => {
+    const withImports = project({
+      manifest: {
+        dependencies: { ky: '^1.0.0' },
+        imports: { '#db': './src/db.js' },
+      },
+      files: new Set(['./src/db.js']),
+    });
+    expect(checkSpecifier('#db', withImports).verdict).toMatchObject({
+      kind: 'relative',
+      resolved: './src/db.js',
+    });
+    expect(checkSpecifier('#missing', withImports).problem).toBe(true);
+  });
+
+  it('follows an internal alias that points at a package', () => {
+    const aliased = project({
+      manifest: { dependencies: { ky: '^1.0.0' }, imports: { '#http': 'ky' } },
+    });
+    expect(checkSpecifier('#http', aliased).verdict.kind).toBe('ok');
   });
 
   it('rejects a URL specifier as a package', () => {
@@ -301,7 +374,12 @@ describe('checkAll', () => {
   });
 
   it('never marks an unverified name safe to install', () => {
-    const results = checkAll(['a-pkg', 'b-pkg', 'ky'], project({ installed: new Map() }));
+    const results = checkAll(['a-pkg', 'b-pkg', 'ky'], project({ installed: new Map() }), {
+      trusted: new Set(['ky', 'a-pkg']),
+    });
+    // `a-pkg` is in the trusted set and is still not a declared dependency
+    // of this project, so it is not something to install on a resolution
+    // failure either.
     expect(results.filter((each) => each.safeToInstall).map((each) => each.specifier)).toEqual(['ky']);
   });
 });

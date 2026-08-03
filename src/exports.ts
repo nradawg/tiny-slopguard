@@ -21,12 +21,21 @@ interface ExportsObject {
 
 export interface ResolveOptions {
   /**
-   * Conditions to match, in priority order.
+   * Conditions that are active. A SET, not a priority list.
    *
-   * Order is the caller's, not the map's — `["import", "node"]` and
-   * `["node", "import"]` can legitimately resolve to different files.
+   * Which target wins is decided by the map's key order, because that is
+   * what Node does — a resolver that honours the caller's order instead
+   * predicts a runtime that does not exist.
    */
   conditions?: readonly string[];
+  /**
+   * What a subpath key looks like: `.` for `exports`, `#` for `imports`.
+   *
+   * The two maps have identical shape and different key prefixes, so a
+   * detector hard-coded to `.` reads every `imports` map as a set of
+   * conditions and resolves nothing.
+   */
+  keyPrefix?: '.' | '#';
 }
 
 export type ExportsResult =
@@ -40,23 +49,38 @@ export type ExportsResult =
 
 const DEFAULT_CONDITIONS = ['node', 'import', 'default'];
 
-function isConditionMap(value: ExportsObject): boolean {
+function isConditionMap(value: ExportsObject, prefix: string): boolean {
   const keys = Object.keys(value);
   if (keys.length === 0) return false;
   // A map whose keys all start with `.` is a subpath map; anything else is
   // a set of conditions for the root. Node treats a MIXED map as an error,
   // and so does this — guessing which half was meant is how a private path
   // gets treated as exported.
-  const subpaths = keys.filter((key) => key.startsWith('.'));
+  const subpaths = keys.filter((key) => key.startsWith(prefix));
   if (subpaths.length === keys.length) return false;
   if (subpaths.length === 0) return true;
   throw new TypeError('An exports map mixes subpath keys with condition keys');
 }
 
-/** Follow conditions down to a string target, or nothing. */
+/**
+ * Follow conditions down to a string target, the way Node does.
+ *
+ * Two details that a straightforward reading gets backwards:
+ *
+ *   CONDITIONS ARE A SET, and the map's key ORDER decides. Iterating the
+ *   caller's condition list instead makes `["import","node"]` and
+ *   `["node","import"]` resolve differently against a map that expresses
+ *   no such preference — so this resolver disagrees with the runtime it
+ *   is predicting.
+ *
+ *   A `null` INSIDE AN ARRAY is a skipped alternative, not a refusal.
+ *   Treating it as terminal rejects maps Node accepts. A `null` reached
+ *   through an object key IS a refusal — that is how a package closes a
+ *   path some wildcard above it opened.
+ */
 function pick(
   value: ExportsField,
-  conditions: readonly string[],
+  conditions: ReadonlySet<string>,
   depth = 0,
 ): string | null | undefined {
   if (depth > 32) return undefined;
@@ -65,18 +89,17 @@ function pick(
   if (Array.isArray(value)) {
     for (const each of value) {
       const found = pick(each, conditions, depth + 1);
-      if (found !== undefined) return found;
+      if (found === undefined || found === null) continue;
+      return found;
     }
     return undefined;
   }
   const object = value as ExportsObject;
-  for (const condition of conditions) {
-    if (Object.hasOwn(object, condition)) {
-      const found = pick(object[condition]!, conditions, depth + 1);
-      if (found !== undefined) return found;
-    }
+  for (const key of Object.keys(object)) {
+    if (key !== 'default' && !conditions.has(key)) continue;
+    const found = pick(object[key]!, conditions, depth + 1);
+    if (found !== undefined) return found;
   }
-  if (Object.hasOwn(object, 'default')) return pick(object['default']!, conditions, depth + 1);
   return undefined;
 }
 
@@ -116,7 +139,8 @@ export function resolveExports(
   options: ResolveOptions = {},
 ): ExportsResult {
   if (exportsField === undefined) return { ok: false, reason: 'noExports' };
-  const conditions = options.conditions ?? DEFAULT_CONDITIONS;
+  const conditions = new Set(options.conditions ?? DEFAULT_CONDITIONS);
+  const prefix = options.keyPrefix ?? '.';
 
   // A bare string or an array exposes ONLY the root.
   if (typeof exportsField === 'string' || Array.isArray(exportsField) || exportsField === null) {
@@ -127,7 +151,7 @@ export function resolveExports(
   }
 
   const object = exportsField as ExportsObject;
-  if (isConditionMap(object)) {
+  if (isConditionMap(object, prefix)) {
     if (subpath !== '.') return { ok: false, reason: 'notExported' };
     const target = pick(object, conditions);
     if (target === null) return { ok: false, reason: 'blocked' };

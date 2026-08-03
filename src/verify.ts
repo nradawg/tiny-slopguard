@@ -31,6 +31,8 @@ export interface PackageManifest {
   name?: string;
   main?: string;
   exports?: ExportsField;
+  /** `#`-prefixed internal aliases. */
+  imports?: Record<string, ExportsField>;
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
@@ -69,6 +71,8 @@ export type Verdict =
   | { kind: 'hallucinated'; name: string }
   /** Not installed, not declared, and nothing has established it exists. */
   | { kind: 'unverified'; name: string; probe: 'absent' | 'unknown' | 'none' }
+  /** The subpath resolves, and the file it resolves to is not there. */
+  | { kind: 'targetMissing'; name: string; subpath: string; target: string }
   | { kind: 'unsupported'; why: string };
 
 export interface CheckResult {
@@ -76,13 +80,41 @@ export interface CheckResult {
   verdict: Verdict;
   /** True when this import would fail, or should not be trusted. */
   problem: boolean;
-  /** Whether installing the name is a safe suggestion. */
+  /**
+   * Whether installing the name is a safe suggestion for automation.
+   *
+   * Only ever true for a name in {@link CheckOptions.trusted}.
+   */
   safeToInstall: boolean;
+  /**
+   * Whether the answer was actually established.
+   *
+   * `false` means the inputs did not carry enough to check — no file
+   * listing, no registry probe — and the verdict is a best reading rather
+   * than a result. A tool that reports unverified as verified is worse
+   * than one that reports nothing.
+   */
+  verified: boolean;
   detail: string;
 }
 
 export interface CheckOptions extends ResolveOptions {
   probe?: RegistryProbe;
+  /**
+   * Names an automated fixer may install without asking.
+   *
+   * A package.json entry is NOT this. In a project an agent wrote, the
+   * same model that invented the import invented the dependency line
+   * under it — so "it is declared" establishes that something wrote it
+   * down, not that anyone chose it. Trust has to come from outside the
+   * file being checked: a lockfile with integrity metadata, an approved
+   * allowlist, or a person.
+   */
+  trusted?: ReadonlySet<string>;
+}
+
+function trusted(options: CheckOptions, name: string): boolean {
+  return options.trusted?.has(name) === true;
 }
 
 function declaredIn(manifest: PackageManifest, name: string): boolean {
@@ -103,19 +135,36 @@ function checkBare(parsed: Parsed, project: Project, options: CheckOptions): Che
   if (installed) {
     const resolved = resolveExports(installed.exports, subpath, options);
     if (resolved.ok) {
+      const path = `${name}/${resolved.target.replace(/^\.\//, '')}`;
+      const present = project.files?.has(path);
+      if (present === false) {
+        // An exports map can point at a file that is not in the tarball.
+        // Node raises ERR_MODULE_NOT_FOUND; a resolver that stops at the
+        // map says the import is fine.
+        return {
+          specifier: parsed.specifier,
+          verdict: { kind: 'targetMissing', name, subpath, target: resolved.target },
+          problem: true,
+          safeToInstall: false,
+          verified: true,
+          detail: `${name} exports ${subpath} as ${resolved.target}, and that file is not there`,
+        };
+      }
       return declared
         ? {
             specifier: parsed.specifier,
             verdict: { kind: 'ok', name, subpath, target: resolved.target },
             problem: false,
             safeToInstall: false,
+            verified: present === true,
             detail: `${name}${subpath === '.' ? '' : subpath.slice(1)} resolves to ${resolved.target}`,
           }
         : {
             specifier: parsed.specifier,
             verdict: { kind: 'undeclared', name, subpath, target: resolved.target },
             problem: true,
-            safeToInstall: true,
+            safeToInstall: trusted(options, name),
+            verified: present === true,
             detail:
               `${name} is in node_modules but not in package.json. It resolves here because ` +
               'something else pulled it in, and it will stop resolving the day that changes.',
@@ -130,9 +179,10 @@ function checkBare(parsed: Parsed, project: Project, options: CheckOptions): Che
       if (known === false) {
         return {
           specifier: parsed.specifier,
-          verdict: { kind: 'notExported', name, subpath, blocked: false },
+          verdict: { kind: 'targetMissing', name, subpath, target: guess },
           problem: true,
           safeToInstall: false,
+          verified: true,
           detail: `${name} has no exports map and ${path} is not present`,
         };
       }
@@ -141,6 +191,9 @@ function checkBare(parsed: Parsed, project: Project, options: CheckOptions): Che
         verdict: { kind: 'ok', name, subpath, target: guess },
         problem: false,
         safeToInstall: false,
+        // Without a file listing this is a reading of the manifest, not a
+        // check of the disk.
+        verified: known === true,
         detail: `${name} has no exports map; resolution falls back to ${guess}`,
       };
     }
@@ -149,6 +202,7 @@ function checkBare(parsed: Parsed, project: Project, options: CheckOptions): Che
       verdict: { kind: 'notExported', name, subpath, blocked: resolved.reason === 'blocked' },
       problem: true,
       safeToInstall: false,
+      verified: true,
       detail:
         `${name} is installed, but its exports map does not expose ${subpath}` +
         (resolved.reason === 'blocked' ? ' — it is explicitly blocked' : '') +
@@ -163,8 +217,17 @@ function checkBare(parsed: Parsed, project: Project, options: CheckOptions): Che
       specifier: parsed.specifier,
       verdict: { kind: 'missing', name },
       problem: true,
-      safeToInstall: true,
-      detail: `${name} is declared in package.json and absent from node_modules`,
+      // Being written down is not being chosen. In a project an agent
+      // wrote, the same model produced the import and the dependency line
+      // under it.
+      safeToInstall: trusted(options, name),
+      verified: true,
+      detail:
+        `${name} is declared in package.json and absent from node_modules` +
+        (trusted(options, name)
+          ? ''
+          : '. Declaring it is not evidence that anyone chose it — pass it in `trusted` (from a ' +
+            'lockfile with integrity, or an approved list) before automation installs it.'),
     };
   }
 
@@ -175,6 +238,7 @@ function checkBare(parsed: Parsed, project: Project, options: CheckOptions): Che
       verdict: { kind: 'hallucinated', name },
       problem: true,
       safeToInstall: false,
+      verified: true,
       detail:
         `${name} is not installed, not declared, and the registry has no such package. This is ` +
         'an invented name. Do not install it — if it appears tomorrow, someone registered it ' +
@@ -186,6 +250,7 @@ function checkBare(parsed: Parsed, project: Project, options: CheckOptions): Che
     verdict: { kind: 'unverified', name, probe: probed === 'exists' ? 'unknown' : probed },
     problem: true,
     safeToInstall: false,
+    verified: probed !== 'none',
     detail:
       probed === 'exists'
         ? `${name} exists on the registry but nobody here has vetted it. Add it to package.json ` +
@@ -209,32 +274,82 @@ export function checkSpecifier(
 
   switch (parsed.kind) {
     case 'builtin':
-      return { specifier, verdict: { kind: 'builtin' }, problem: false, safeToInstall: false, detail: 'Node builtin' };
+      return {
+        specifier,
+        verdict: { kind: 'builtin' },
+        problem: false,
+        safeToInstall: false,
+        verified: true,
+        detail: 'Node builtin',
+      };
     case 'relative':
     case 'absolute': {
       const known = project.files?.has(specifier);
       return {
         specifier,
-        verdict: known === false ? { kind: 'unsupported', why: 'file not found' } : { kind: 'relative', resolved: specifier },
+        verdict:
+          known === false
+            ? { kind: 'unsupported', why: 'file not found' }
+            : { kind: 'relative', resolved: specifier },
         problem: known === false,
         safeToInstall: false,
+        verified: known !== undefined,
         detail: known === false ? `${specifier} is not present` : `${specifier} is a path import`,
       };
     }
-    case 'internal':
+    case 'internal': {
+      // Resolved against the project's own `imports` map. Waving these
+      // through means a typo or a blocked alias reads as fine while Node
+      // raises ERR_PACKAGE_IMPORT_NOT_DEFINED.
+      const map = project.manifest.imports;
+      if (map === undefined) {
+        return {
+          specifier,
+          verdict: { kind: 'unsupported', why: 'the project declares no imports map' },
+          problem: true,
+          safeToInstall: false,
+          verified: true,
+          detail: `${specifier} is a package-internal import and this package has no imports map`,
+        };
+      }
+      const resolved = resolveExports(map as never, specifier, { ...options, keyPrefix: '#' });
+      if (!resolved.ok) {
+        return {
+          specifier,
+          verdict: { kind: 'unsupported', why: `imports map does not define ${specifier}` },
+          problem: true,
+          safeToInstall: false,
+          verified: true,
+          detail:
+            `${specifier} is not defined by this package's imports map` +
+            (resolved.reason === 'blocked' ? ' — it is explicitly blocked' : ''),
+        };
+      }
+      // An internal alias can point at a bare specifier, which then has to
+      // resolve like any other.
+      if (!resolved.target.startsWith('./') && !resolved.target.startsWith('/')) {
+        return checkSpecifier(resolved.target, project, options);
+      }
+      const present = project.files?.has(resolved.target);
       return {
         specifier,
-        verdict: { kind: 'unsupported', why: 'package imports (#) are not resolved here' },
-        problem: false,
+        verdict:
+          present === false
+            ? { kind: 'unsupported', why: `${resolved.target} is not present` }
+            : { kind: 'relative', resolved: resolved.target },
+        problem: present === false,
         safeToInstall: false,
-        detail: `${specifier} is a package-internal import`,
+        verified: present !== undefined,
+        detail: `${specifier} maps to ${resolved.target}`,
       };
+    }
     case 'url':
       return {
         specifier,
         verdict: { kind: 'unsupported', why: 'URL or unknown protocol' },
         problem: true,
         safeToInstall: false,
+        verified: true,
         detail: `${specifier} is not a package specifier and does not resolve as one`,
       };
     default:
