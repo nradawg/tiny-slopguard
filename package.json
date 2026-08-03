@@ -1,0 +1,36 @@
+{
+  "name": "tiny-slopguard",
+  "version": "0.1.0",
+  "description": "Verify every import resolves — installed, subpath-exported, not hallucinated — and never collapse \"not installed\" into \"does not exist\", because auto-installing the second is slopsquatting.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepack": "npm run build",
+    "test": "vitest run"
+  },
+  "keywords": [
+    "imports",
+    "slopsquatting",
+    "hallucination",
+    "exports",
+    "resolution",
+    "supply-chain"
+  ],
+  "author": "Nick Raddon",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.2",
+    "typescript": "^5.5.0",
+    "vitest": "^2.0.0"
+  }
+}
