@@ -18,6 +18,17 @@ const project = (over: Partial<Project> = {}): Project => ({
     ['ky', { name: 'ky', exports: { '.': './dist/index.js' } }],
     ['lodash', { name: 'lodash', main: './lodash.js' }],
   ]),
+  // A file inventory by default: without one nothing has looked at the
+  // disk, and the verifier says so rather than approving.
+  files: new Set([
+    'ky/dist/index.js',
+    'lodash/lodash.js',
+    'pkg/index.js',
+    'pkg/lib/sub.js',
+    'pkg/src/f/a.js',
+    'pkg/dist/index.js',
+    'chalk/index.js',
+  ]),
   ...over,
 });
 
@@ -92,17 +103,33 @@ describe('missing versus invented', () => {
     // An exports map can point at a file the tarball does not contain.
     const broken = project({
       manifest: { dependencies: { pkg: '^1.0.0' } },
-      installed: new Map([['pkg', { name: 'pkg', exports: { '.': './dist/index.js' } }]]),
-      files: new Set(['pkg/package.json']),
+      installed: new Map([['pkg', { name: 'pkg', exports: { '.': './missing.js' } }]]),
     });
     expect(checkSpecifier('pkg', broken).verdict.kind).toBe('targetMissing');
   });
 
-  it('says when it could not actually check', () => {
-    // No file listing means the manifest was read, not the disk.
-    expect(checkSpecifier('ky', project()).verified).toBe(false);
-    const withFiles = project({ files: new Set(['ky/dist/index.js']) });
-    expect(checkSpecifier('ky', withFiles).verified).toBe(true);
+  it('follows CommonJS extension and index fallbacks', () => {
+    // `require("pkg/lib/sub")` resolves `pkg/lib/sub.js`.
+    const cjs = project({
+      manifest: { dependencies: { pkg: '^1.0.0' } },
+      installed: new Map([['pkg', { name: 'pkg', main: './index.js' }]]),
+    });
+    expect(checkSpecifier('pkg/lib/sub', cjs, { syntax: 'require' }).verdict.kind).toBe('ok');
+    expect(checkSpecifier('pkg/lib/nope', cjs, { syntax: 'require' }).verdict.kind).toBe(
+      'targetMissing',
+    );
+  });
+
+  it('will not approve an import it never checked', () => {
+    // Without a file inventory the answer is a reading of two manifests,
+    // and a consumer filtering on `problem` would approve an import whose
+    // file may not be there at all.
+    const blind = project({ files: undefined });
+    const result = checkSpecifier('ky', blind);
+    expect(result.verdict.kind).toBe('unchecked');
+    expect(result.problem).toBe(true);
+    expect(result.verified).toBe(false);
+    expect(checkSpecifier('ky', project()).verified).toBe(true);
   });
 
   it('accepts a declared, installed package', () => {
@@ -204,6 +231,16 @@ describe('exports resolution', () => {
     });
   });
 
+  it('refuses encoded traversal and case-variant node_modules', () => {
+    // Node compares segments after URL decoding, and the directory check
+    // is not case-sensitive.
+    for (const target of ['./%2e%2e/outside.js', './NODE_MODULES/x.js', './a\\b.js', './%2f..%2fx.js']) {
+      expect(resolveExports({ './t': target }, './t'), target).toMatchObject({
+        reason: 'invalidTarget',
+      });
+    }
+  });
+
   it('checks a wildcard target AFTER expansion', () => {
     expect(resolveExports({ './*': './lib/*.js' }, './../escape')).toMatchObject({
       reason: 'invalidTarget',
@@ -301,8 +338,7 @@ describe('specifiers', () => {
   it('resolves a relative import against the file that wrote it', () => {
     // Without the importer, `./config.js` in src/worker.js verifies
     // against a root config.js that has nothing to do with it.
-    const files = new Set(['src/worker.js', 'config.js']);
-    const withFiles = project({ files });
+    const withFiles = project({ files: new Set(['src/worker.js', 'config.js']) });
     expect(checkSpecifier('./config.js', withFiles, { from: 'src/worker.js' }).problem).toBe(true);
     expect(checkSpecifier('./config.js', withFiles, { from: 'other.js' }).problem).toBe(false);
   });
@@ -375,7 +411,8 @@ describe('specifiers', () => {
   });
 
   it('passes a relative import through', () => {
-    expect(checkSpecifier('./local.js', project()).verdict.kind).toBe('relative');
+    const withLocal = project({ files: new Set(['./local.js']) });
+    expect(checkSpecifier('./local.js', withLocal).verdict.kind).toBe('relative');
   });
 
   it('reports a relative import that is not there', () => {
@@ -397,7 +434,7 @@ describe('specifiers', () => {
         dependencies: { ky: '^1.0.0' },
         imports: { '#db': './src/db.js' },
       },
-      files: new Set(['./src/db.js']),
+      files: new Set(['./src/db.js', 'ky/dist/index.js']),
     });
     expect(checkSpecifier('#db', withImports).verdict).toMatchObject({
       kind: 'relative',
@@ -472,6 +509,16 @@ describe('scanning', () => {
   it('descends into a nested template expression', () => {
     const source = 'const x = `a ${`b ${require("deep")}`}`;';
     expect(scanSource(source).map((each) => each.specifier)).toEqual(['deep']);
+  });
+
+  it('does not read a method call as an import', () => {
+    // `loader.import("ghost")` is an ordinary call, and reporting it as a
+    // hallucinated package blocks a project that is perfectly fine.
+    expect(scanSource('loader.import("ghost");').map((e) => e.specifier)).toEqual([]);
+    expect(scanSource('this.require("ghost");').map((e) => e.specifier)).toEqual([]);
+    expect(scanSource('const x = obj.import("ghost");').map((e) => e.specifier)).toEqual([]);
+    // The real forms still land.
+    expect(scanSource('require("real");').map((e) => e.specifier)).toEqual(['real']);
   });
 
   it('finds a dynamic import that carries options', () => {

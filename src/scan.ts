@@ -17,12 +17,16 @@
  */
 
 const IMPORT_PATTERNS: readonly { pattern: RegExp; syntax: Syntax }[] = [
-  { pattern: /\bimport\s+(?:[\w*{},\s$]+\s+from\s+)?(['"])([^'"]+)\1/g, syntax: 'import' },
-  { pattern: /\bexport\s+(?:[\w*{},\s$]+\s+)?from\s+(['"])([^'"]+)\1/g, syntax: 'import' },
+  // `(?<![.\w$])` on every keyword. Without it `loader.import("ghost")`
+  // and `this.require("ghost")` are read as imports, and an ordinary
+  // method call is reported as a hallucinated package — a false finding
+  // that blocks a project which is perfectly fine.
+  { pattern: /(?<![.\w$])import\s+(?:[\w*{},\s$]+\s+from\s+)?(['"])([^'"]+)\1/g, syntax: 'import' },
+  { pattern: /(?<![.\w$])export\s+(?:[\w*{},\s$]+\s+)?from\s+(['"])([^'"]+)\1/g, syntax: 'import' },
   // `[,)]` and not `)`: `import("ghost", { with: … })` is valid and
   // executes, and a pattern demanding the closing paren finds nothing.
-  { pattern: /\bimport\s*\(\s*(['"])([^'"]+)\1\s*[,)]/g, syntax: 'dynamic' },
-  { pattern: /\brequire\s*\(\s*(['"])([^'"]+)\1\s*[,)]/g, syntax: 'require' },
+  { pattern: /(?<![.\w$])import\s*\(\s*(['"])([^'"]+)\1\s*[,)]/g, syntax: 'dynamic' },
+  { pattern: /(?<![.\w$])require\s*\(\s*(['"])([^'"]+)\1\s*[,)]/g, syntax: 'require' },
 ];
 
 /**

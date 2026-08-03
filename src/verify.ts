@@ -91,6 +91,14 @@ export type Verdict =
   | { kind: 'unverified'; name: string; probe: 'absent' | 'unknown' | 'none' }
   /** The subpath resolves, and the file it resolves to is not there. */
   | { kind: 'targetMissing'; name: string; subpath: string; target: string }
+  /**
+   * It resolves on paper and nothing checked the disk.
+   *
+   * A problem on purpose. Without a file inventory the answer is a
+   * reading of two manifests, and a consumer filtering on `problem`
+   * would otherwise approve an import whose file may not exist.
+   */
+  | { kind: 'unchecked'; name: string; subpath: string; target: string }
   | { kind: 'unsupported'; why: string };
 
 export interface CheckResult {
@@ -144,6 +152,27 @@ export interface CheckOptions extends ResolveOptions {
   visited?: ReadonlySet<string>;
 }
 
+/**
+ * What CommonJS would try for a path, in order.
+ *
+ * `require("pkg/lib/foo")` resolves `foo.js`, `foo.json`, `foo.node`, and
+ * `foo/index.js`. Checking only the literal path calls a working import
+ * missing.
+ */
+export function commonjsCandidates(path: string): string[] {
+  return [
+    path,
+    `${path}.js`,
+    `${path}.json`,
+    `${path}.node`,
+    `${path}.mjs`,
+    `${path}.cjs`,
+    `${path}/index.js`,
+    `${path}/index.json`,
+    `${path}/index.node`,
+  ];
+}
+
 function trusted(options: CheckOptions, name: string): boolean {
   return options.trusted?.has(name) === true;
 }
@@ -181,13 +210,25 @@ function checkBare(parsed: Parsed, project: Project, options: CheckOptions): Che
           detail: `${name} exports ${subpath} as ${resolved.target}, and that file is not there`,
         };
       }
+      if (present === undefined) {
+        return {
+          specifier: parsed.specifier,
+          verdict: { kind: 'unchecked', name, subpath, target: resolved.target },
+          problem: true,
+          safeToInstall: false,
+          verified: false,
+          detail:
+            `${name}${subpath === '.' ? '' : subpath.slice(1)} maps to ${resolved.target}, and ` +
+            'nothing here has looked at the disk. Supply `files` to turn this into an answer.',
+        };
+      }
       return declared
         ? {
             specifier: parsed.specifier,
             verdict: { kind: 'ok', name, subpath, target: resolved.target },
             problem: false,
             safeToInstall: false,
-            verified: present === true,
+            verified: true,
             detail: `${name}${subpath === '.' ? '' : subpath.slice(1)} resolves to ${resolved.target}`,
           }
         : {
@@ -206,7 +247,23 @@ function checkBare(parsed: Parsed, project: Project, options: CheckOptions): Che
       // module does not have one unless the caller supplied it.
       const guess = subpath === '.' ? (installed.main ?? './index.js') : subpath;
       const path = `${name}/${guess.replace(/^\.\//, '')}`;
-      const known = project.files?.has(path);
+      // CommonJS resolves extensions and directory indexes, so
+      // `require("pkg/lib/foo")` finds `pkg/lib/foo.js`. Demanding the
+      // literal path reports a working import as missing.
+      const known =
+        project.files === undefined
+          ? undefined
+          : commonjsCandidates(path).some((candidate) => project.files!.has(candidate));
+      if (known === undefined) {
+        return {
+          specifier: parsed.specifier,
+          verdict: { kind: 'unchecked', name, subpath, target: guess },
+          problem: true,
+          safeToInstall: false,
+          verified: false,
+          detail: `${name} has no exports map, and nothing here has looked at the disk`,
+        };
+      }
       if (known === false) {
         return {
           specifier: parsed.specifier,
@@ -222,9 +279,7 @@ function checkBare(parsed: Parsed, project: Project, options: CheckOptions): Che
         verdict: { kind: 'ok', name, subpath, target: guess },
         problem: false,
         safeToInstall: false,
-        // Without a file listing this is a reading of the manifest, not a
-        // check of the disk.
-        verified: known === true,
+        verified: true,
         detail: `${name} has no exports map; resolution falls back to ${guess}`,
       };
     }
@@ -344,10 +399,14 @@ export function checkSpecifier(
       // When the importer is known, ONLY its resolved path counts. Falling
       // back to the raw specifier lets a root `config.js` vouch for an
       // import in `src/worker.js` that meant `src/config.js`.
-      const candidates =
+      const bases =
         options.from !== undefined && parsed.kind === 'relative'
           ? [resolvedPath, `./${resolvedPath}`]
           : [specifier, resolvedPath, `./${resolvedPath}`];
+      // Extension and index fallbacks for `require`; ESM paths must be
+      // exact, so only the literal candidates apply there.
+      const candidates =
+        options.syntax === 'require' ? bases.flatMap((base) => commonjsCandidates(base)) : bases;
       const known =
         project.files === undefined
           ? undefined

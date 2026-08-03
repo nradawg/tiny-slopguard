@@ -161,8 +161,29 @@ function validTarget(target: string, prefix: string): boolean {
     return true;
   }
   if (!target.startsWith('./')) return false;
-  const segments = target.slice(2).split('/');
-  return !segments.some((segment) => segment === '..' || segment === '.' || segment === 'node_modules');
+  // A backslash is a separator on Windows and Node rejects it outright.
+  if (target.includes('\\')) return false;
+
+  // Decoded first. Node compares segments AFTER URL decoding, so
+  // `./%2e%2e/outside.js` escapes the package while a literal-segment
+  // check waves it through — and `%2f` smuggles a separator past the
+  // split entirely.
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(target);
+  } catch {
+    return false;
+  }
+  if (decoded.includes('\\')) return false;
+  const segments = decoded.slice(2).split('/');
+  return !segments.some(
+    (segment) =>
+      segment === '..' ||
+      segment === '.' ||
+      // Case-insensitive: the check is about the directory, and the
+      // filesystem underneath may not care about case.
+      segment.toLowerCase() === 'node_modules',
+  );
 }
 
 export function resolveExports(
