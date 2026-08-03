@@ -40,6 +40,8 @@ export interface ResolveOptions {
 
 export type ExportsResult =
   | { ok: true; target: string }
+  /** The map names a target Node refuses: outside the package, or bare. */
+  | { ok: false; reason: 'invalidTarget'; target: string }
   /** The map exists and does not expose this subpath. */
   | { ok: false; reason: 'notExported' }
   /** The map explicitly blocks it with a `null` target. */
@@ -119,18 +121,42 @@ function bestKey(map: ExportsObject, subpath: string): string | undefined {
   for (const key of Object.keys(map)) {
     const star = key.indexOf('*');
     if (star === -1) continue;
-    // Node honours only the FIRST `*`; a second is literal.
+    // A key with two wildcards is not a pattern Node supports, and
+    // guessing one is how an unintended path opens.
+    if (key.indexOf('*', star + 1) !== -1) continue;
     const base = key.slice(0, star);
     const tail = key.slice(star + 1);
     if (!subpath.startsWith(base)) continue;
     if (!subpath.endsWith(tail)) continue;
     if (subpath.length < base.length + tail.length) continue;
-    if (base.length > bestBase) {
+    // Longest base wins; on a tie the LONGER KEY wins. Keeping the first
+    // declaration instead sends `./x.js` through `./*` when `./*.js` was
+    // written specifically to block it.
+    if (base.length > bestBase || (base.length === bestBase && best !== undefined && key.length > best.length)) {
       bestBase = base.length;
       best = key;
     }
   }
   return best;
+}
+
+/**
+ * Whether Node would accept this target string.
+ *
+ * `exports` targets must stay inside the package: `./`-relative, no `..`
+ * segments, no `node_modules`. `imports` may additionally name another
+ * package. A resolver that returns any selected string reports
+ * `{"exports": "../outside.js"}` as resolvable when Node throws
+ * ERR_INVALID_PACKAGE_TARGET.
+ */
+function validTarget(target: string, prefix: string): boolean {
+  if (prefix === '#' && !target.startsWith('./') && !target.startsWith('/') && !target.startsWith('../')) {
+    // An internal alias may point at another package.
+    return true;
+  }
+  if (!target.startsWith('./')) return false;
+  const segments = target.slice(2).split('/');
+  return !segments.some((segment) => segment === '..' || segment === '.' || segment === 'node_modules');
 }
 
 export function resolveExports(
@@ -147,7 +173,10 @@ export function resolveExports(
     if (subpath !== '.') return { ok: false, reason: 'notExported' };
     const target = pick(exportsField, conditions);
     if (target === null) return { ok: false, reason: 'blocked' };
-    return target === undefined ? { ok: false, reason: 'notExported' } : { ok: true, target };
+    if (target === undefined) return { ok: false, reason: 'notExported' };
+    return validTarget(target, prefix)
+      ? { ok: true, target }
+      : { ok: false, reason: 'invalidTarget', target };
   }
 
   const object = exportsField as ExportsObject;
@@ -155,7 +184,10 @@ export function resolveExports(
     if (subpath !== '.') return { ok: false, reason: 'notExported' };
     const target = pick(object, conditions);
     if (target === null) return { ok: false, reason: 'blocked' };
-    return target === undefined ? { ok: false, reason: 'notExported' } : { ok: true, target };
+    if (target === undefined) return { ok: false, reason: 'notExported' };
+    return validTarget(target, prefix)
+      ? { ok: true, target }
+      : { ok: false, reason: 'invalidTarget', target };
   }
 
   const key = bestKey(object, subpath);
@@ -167,8 +199,16 @@ export function resolveExports(
   if (target === undefined) return { ok: false, reason: 'notExported' };
 
   const star = key.indexOf('*');
-  if (star === -1) return { ok: true, target };
-
-  const captured = subpath.slice(star, subpath.length - (key.length - star - 1));
-  return { ok: true, target: target.replace(/\*/g, captured) };
+  const expanded =
+    star === -1
+      ? target
+      : target.replace(
+          /\*/g,
+          subpath.slice(star, subpath.length - (key.length - star - 1)),
+        );
+  // Checked AFTER expansion: a wildcard can produce `..` from a subpath
+  // the caller supplied.
+  return validTarget(expanded, prefix)
+    ? { ok: true, target: expanded }
+    : { ok: false, reason: 'invalidTarget', target: expanded };
 }

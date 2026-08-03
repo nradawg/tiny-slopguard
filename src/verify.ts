@@ -25,7 +25,25 @@
  */
 
 import { resolveExports, type ExportsField, type ResolveOptions } from './exports.js';
+import { conditionsFor, type Syntax } from './scan.js';
 import { parseSpecifier, SlopguardError, type Parsed } from './specifier.js';
+
+/** Normalise `a/b/../c` without touching the filesystem. */
+export function joinPath(from: string, specifier: string): string {
+  const base = from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : '.';
+  const segments = `${base}/${specifier}`.split('/');
+  const out: string[] = [];
+  for (const segment of segments) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
+      else out.push('..');
+      continue;
+    }
+    out.push(segment);
+  }
+  return out.join('/');
+}
 
 export interface PackageManifest {
   name?: string;
@@ -111,6 +129,17 @@ export interface CheckOptions extends ResolveOptions {
    * allowlist, or a person.
    */
   trusted?: ReadonlySet<string>;
+  /**
+   * The file doing the importing, so a relative specifier can be resolved.
+   *
+   * Without it, `./config.js` is tested as a project-root path — so an
+   * import in `src/worker.js` verifies against a root `config.js` while
+   * `src/config.js` does not exist, and the check reports success for an
+   * import that fails at runtime.
+   */
+  from?: string;
+  /** How the import was written. Decides the conditions. See scan.ts. */
+  syntax?: Syntax;
 }
 
 function trusted(options: CheckOptions, name: string): boolean {
@@ -197,6 +226,18 @@ function checkBare(parsed: Parsed, project: Project, options: CheckOptions): Che
         detail: `${name} has no exports map; resolution falls back to ${guess}`,
       };
     }
+    if (resolved.reason === 'invalidTarget') {
+      return {
+        specifier: parsed.specifier,
+        verdict: { kind: 'notExported', name, subpath, blocked: false },
+        problem: true,
+        safeToInstall: false,
+        verified: true,
+        detail:
+          `${name} maps ${subpath} to ${resolved.target}, which Node refuses — an exports target ` +
+          'has to stay inside the package.',
+      };
+    }
     return {
       specifier: parsed.specifier,
       verdict: { kind: 'notExported', name, subpath, blocked: resolved.reason === 'blocked' },
@@ -271,6 +312,15 @@ export function checkSpecifier(
     throw new SlopguardError('A project with an `installed` Map is required', 'badArgs');
   }
   const parsed = parseSpecifier(specifier);
+  // The conditions follow how the import was WRITTEN. A package whose
+  // `require` target is missing and whose `import` target is fine resolves
+  // differently for the two, and always assuming `import` calls the broken
+  // one healthy.
+  const withConditions: CheckOptions = {
+    ...options,
+    conditions: options.conditions ?? (options.syntax ? conditionsFor(options.syntax) : undefined),
+  };
+  options = withConditions;
 
   switch (parsed.kind) {
     case 'builtin':
@@ -284,17 +334,30 @@ export function checkSpecifier(
       };
     case 'relative':
     case 'absolute': {
-      const known = project.files?.has(specifier);
+      // Resolved against the importer, when the caller said what it is.
+      const resolvedPath =
+        parsed.kind === 'relative' && options.from !== undefined
+          ? joinPath(options.from, specifier)
+          : specifier;
+      const known =
+        project.files === undefined
+          ? undefined
+          : project.files.has(resolvedPath) ||
+            project.files.has(`./${resolvedPath}`) ||
+            project.files.has(specifier);
       return {
         specifier,
         verdict:
           known === false
             ? { kind: 'unsupported', why: 'file not found' }
-            : { kind: 'relative', resolved: specifier },
+            : { kind: 'relative', resolved: resolvedPath },
         problem: known === false,
         safeToInstall: false,
         verified: known !== undefined,
-        detail: known === false ? `${specifier} is not present` : `${specifier} is a path import`,
+        detail:
+          known === false
+            ? `${specifier} from ${options.from ?? '<unknown file>'} resolves to ${resolvedPath}, which is not present`
+            : `${specifier} is a path import`,
       };
     }
     case 'internal': {

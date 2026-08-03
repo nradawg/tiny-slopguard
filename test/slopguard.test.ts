@@ -192,6 +192,38 @@ describe('exports resolution', () => {
     expect(resolveExports('./index.js', './sub')).toEqual({ ok: false, reason: 'notExported' });
   });
 
+  it('refuses a target that escapes the package', () => {
+    // Node throws ERR_INVALID_PACKAGE_TARGET.
+    expect(resolveExports('../outside.js', '.')).toMatchObject({ reason: 'invalidTarget' });
+    expect(resolveExports('dep', '.')).toMatchObject({ reason: 'invalidTarget' });
+    expect(resolveExports({ './a': './x/../../y.js' }, './a')).toMatchObject({
+      reason: 'invalidTarget',
+    });
+    expect(resolveExports({ './n': './node_modules/x.js' }, './n')).toMatchObject({
+      reason: 'invalidTarget',
+    });
+  });
+
+  it('checks a wildcard target AFTER expansion', () => {
+    expect(resolveExports({ './*': './lib/*.js' }, './../escape')).toMatchObject({
+      reason: 'invalidTarget',
+    });
+  });
+
+  it('prefers the longer key when wildcard prefixes tie', () => {
+    // `./*.js` was written specifically to block what `./*` opens.
+    const map = { './*': './general/*.js', './*.js': null };
+    expect(resolveExports(map, './x.js')).toEqual({ ok: false, reason: 'blocked' });
+    expect(resolveExports(map, './x')).toEqual({ ok: true, target: './general/x.js' });
+  });
+
+  it('ignores a key with two wildcards', () => {
+    expect(resolveExports({ './*/*': './a/*.js' }, './x/y')).toEqual({
+      ok: false,
+      reason: 'notExported',
+    });
+  });
+
   it('reports no map at all as a distinct answer', () => {
     expect(resolveExports(undefined, './anything')).toEqual({ ok: false, reason: 'noExports' });
   });
@@ -245,6 +277,35 @@ describe('specifiers', () => {
 
   it('refuses a scope with no package', () => {
     expect(() => parseSpecifier('@scope')).toThrow(/scope with no package/);
+  });
+
+  it('resolves a relative import against the file that wrote it', () => {
+    // Without the importer, `./config.js` in src/worker.js verifies
+    // against a root config.js that has nothing to do with it.
+    const files = new Set(['src/worker.js', 'config.js']);
+    const withFiles = project({ files });
+    expect(checkSpecifier('./config.js', withFiles, { from: 'src/worker.js' }).problem).toBe(true);
+    expect(checkSpecifier('./config.js', withFiles, { from: 'other.js' }).problem).toBe(false);
+  });
+
+  it('normalises a parent-relative import', () => {
+    const withFiles = project({ files: new Set(['src/config.js']) });
+    expect(
+      checkSpecifier('../src/config.js', withFiles, { from: 'test/unit.js' }).verdict,
+    ).toMatchObject({ kind: 'relative', resolved: 'src/config.js' });
+  });
+
+  it('picks conditions from how the import was written', () => {
+    const dual = project({
+      manifest: { dependencies: { pkg: '^1.0.0' } },
+      installed: new Map([
+        ['pkg', { name: 'pkg', exports: { '.': { require: './cjs.js', import: './esm.js' } } }],
+      ]),
+      files: new Set(['pkg/esm.js']),
+    });
+    expect(checkSpecifier('pkg', dual, { syntax: 'import' }).verdict.kind).toBe('ok');
+    // The CommonJS target is not on disk; assuming `import` calls it fine.
+    expect(checkSpecifier('pkg', dual, { syntax: 'require' }).verdict.kind).toBe('targetMissing');
   });
 
   it('does not accept node: on a name that is not a builtin', () => {
@@ -346,6 +407,27 @@ describe('scanning', () => {
   it('does not find an import inside a string', () => {
     const source = `const doc = "import x from 'ghost'";\nimport y from 'real';`;
     expect(scanSource(source).map((each) => each.specifier)).toEqual(['real']);
+  });
+
+  it('finds a dynamic import inside a template expression', () => {
+    // A template looks like inert text and is not.
+    const source = 'const x = `value: ${await import("ghost")}`;';
+    expect(scanSource(source).map((each) => each.specifier)).toEqual(['ghost']);
+  });
+
+  it('still ignores the literal text of a template', () => {
+    const source = 'const doc = `import x from "ghost"`;\nimport y from "real";';
+    expect(scanSource(source).map((each) => each.specifier)).toEqual(['real']);
+  });
+
+  it('descends into a nested template expression', () => {
+    const source = 'const x = `a ${`b ${require("deep")}`}`;';
+    expect(scanSource(source).map((each) => each.specifier)).toEqual(['deep']);
+  });
+
+  it('records how each import was written', () => {
+    const source = "import a from 'alpha';\nconst b = require('beta');\nimport('gamma');";
+    expect(scanSource(source).map((each) => each.syntax)).toEqual(['import', 'require', 'dynamic']);
   });
 
   it('reports the line an import sat on', () => {
