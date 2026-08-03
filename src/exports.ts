@@ -49,7 +49,8 @@ export type ExportsResult =
   /** No `exports` field at all — fall back to the filesystem. */
   | { ok: false; reason: 'noExports' };
 
-const DEFAULT_CONDITIONS = ['node', 'import', 'default'];
+// `node-addons` is active unless Node runs with --no-addons.
+const DEFAULT_CONDITIONS = ['node', 'node-addons', 'import', 'default'];
 
 function isConditionMap(value: ExportsObject, prefix: string): boolean {
   const keys = Object.keys(value);
@@ -83,6 +84,7 @@ function isConditionMap(value: ExportsObject, prefix: string): boolean {
 function pick(
   value: ExportsField,
   conditions: ReadonlySet<string>,
+  prefix: string,
   depth = 0,
 ): string | null | undefined {
   if (depth > 32) return undefined;
@@ -90,8 +92,12 @@ function pick(
   if (typeof value === 'string') return value;
   if (Array.isArray(value)) {
     for (const each of value) {
-      const found = pick(each, conditions, depth + 1);
+      const found = pick(each, conditions, prefix, depth + 1);
       if (found === undefined || found === null) continue;
+      // An INVALID alternative is skipped too. Node catches the invalid
+      // package target and tries the next one, so rejecting the whole
+      // array turns a compatibility fallback into a failure.
+      if (!validTarget(found, prefix)) continue;
       return found;
     }
     return undefined;
@@ -99,7 +105,7 @@ function pick(
   const object = value as ExportsObject;
   for (const key of Object.keys(object)) {
     if (key !== 'default' && !conditions.has(key)) continue;
-    const found = pick(object[key]!, conditions, depth + 1);
+    const found = pick(object[key]!, conditions, prefix, depth + 1);
     if (found !== undefined) return found;
   }
   return undefined;
@@ -171,7 +177,7 @@ export function resolveExports(
   // A bare string or an array exposes ONLY the root.
   if (typeof exportsField === 'string' || Array.isArray(exportsField) || exportsField === null) {
     if (subpath !== '.') return { ok: false, reason: 'notExported' };
-    const target = pick(exportsField, conditions);
+    const target = pick(exportsField, conditions, prefix);
     if (target === null) return { ok: false, reason: 'blocked' };
     if (target === undefined) return { ok: false, reason: 'notExported' };
     return validTarget(target, prefix)
@@ -182,7 +188,7 @@ export function resolveExports(
   const object = exportsField as ExportsObject;
   if (isConditionMap(object, prefix)) {
     if (subpath !== '.') return { ok: false, reason: 'notExported' };
-    const target = pick(object, conditions);
+    const target = pick(object, conditions, prefix);
     if (target === null) return { ok: false, reason: 'blocked' };
     if (target === undefined) return { ok: false, reason: 'notExported' };
     return validTarget(target, prefix)
@@ -192,7 +198,7 @@ export function resolveExports(
 
   const key = bestKey(object, subpath);
   if (key === undefined) return { ok: false, reason: 'notExported' };
-  const target = pick(object[key]!, conditions);
+  const target = pick(object[key]!, conditions, prefix);
   // A `null` target is not an absence. It is a package saying "not this
   // one" about a path some wildcard above it would otherwise expose.
   if (target === null) return { ok: false, reason: 'blocked' };

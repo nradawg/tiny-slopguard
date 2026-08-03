@@ -217,6 +217,25 @@ describe('exports resolution', () => {
     expect(resolveExports(map, './x')).toEqual({ ok: true, target: './general/x.js' });
   });
 
+  it('selects the node-addons target when it is listed first', () => {
+    // Node picks it unless run with --no-addons; resolving to the
+    // fallback calls a missing .node file healthy.
+    const map = { '.': { 'node-addons': './native.node', default: './fallback.js' } };
+    expect(resolveExports(map, '.')).toEqual({ ok: true, target: './native.node' });
+    expect(resolveExports(map, '.', { conditions: ['node', 'default'] })).toEqual({
+      ok: true,
+      target: './fallback.js',
+    });
+  });
+
+  it('skips an invalid array alternative rather than failing the map', () => {
+    // Node catches the invalid target and tries the next one.
+    expect(resolveExports({ '.': ['../invalid.js', './valid.js'] }, '.')).toEqual({
+      ok: true,
+      target: './valid.js',
+    });
+  });
+
   it('ignores a key with two wildcards', () => {
     expect(resolveExports({ './*/*': './a/*.js' }, './x/y')).toEqual({
       ok: false,
@@ -461,6 +480,13 @@ describe('scanning', () => {
     expect(
       scanSource('await import("g2", { with: { type: "json" } });').map((e) => e.specifier),
     ).toEqual(['g2']);
+  });
+
+  it('does not let a comment brace close a template expression', () => {
+    // The `}` inside the comment ends traversal early, and everything
+    // after it is never scanned.
+    const source = 'const x = `a ${ /* } */ import("ghost-package") }`;';
+    expect(scanSource(source).map((e) => e.specifier)).toEqual(['ghost-package']);
   });
 
   it('records how each import was written', () => {

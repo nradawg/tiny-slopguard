@@ -142,10 +142,27 @@ function skipQuoted(source: string, at: number, stop: number): number {
   return stop;
 }
 
-/** Index of the `}` closing the `{` at `at`, counting nesting. */
+/**
+ * Index of the `}` closing the `{` at `at`, counting nesting.
+ *
+ * Comments are skipped, not counted. A brace inside one — `${ /* } *\/
+ * import("ghost") }` — ends the expression early otherwise, and the code
+ * after it is never scanned at all.
+ */
 function matchBrace(source: string, at: number, stop: number): number {
   let depth = 0;
   for (let index = at; index < stop; index++) {
+    const two = source.slice(index, index + 2);
+    if (two === '//') {
+      const end = source.indexOf('\n', index);
+      index = (end === -1 || end > stop ? stop : end) - 1;
+      continue;
+    }
+    if (two === '/*') {
+      const end = source.indexOf('*/', index + 2);
+      index = (end === -1 || end + 2 > stop ? stop : end + 2) - 1;
+      continue;
+    }
     const char = source[index]!;
     if (char === '{') depth++;
     else if (char === '}') {
@@ -202,5 +219,11 @@ export function scanSource(source: string): Found[] {
 
 /** Node's condition set for a given syntax. */
 export function conditionsFor(syntax: Syntax): string[] {
-  return syntax === 'require' ? ['node', 'require', 'default'] : ['node', 'import', 'default'];
+  // `node-addons` is on unless Node is run with --no-addons, and a map
+  // that lists it before `default` resolves to the native target. Leaving
+  // it out reports the fallback as the answer and calls a missing .node
+  // file healthy.
+  return syntax === 'require'
+    ? ['node', 'node-addons', 'require', 'default']
+    : ['node', 'node-addons', 'import', 'default'];
 }
